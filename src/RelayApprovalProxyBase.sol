@@ -57,6 +57,13 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
     ///         invalid, or a tail with an order id does not deposit into a known depository
     error InvalidTail();
 
+    /// @notice Revert if the owner did not allow the Permit2 that the caller names, or if the owner allows a
+    ///         contract that does not answer with the EIP-712 domain of Permit2 for its own address and chain
+    error InvalidPermit2();
+
+    /// @notice Revert if an allowed Permit2 moved less of `token` to the router than the permit names
+    error InsufficientTransfer(address token);
+
     /// @notice The last call of a limit-order fill, as the user signs it: at least `minAmount` of `token`
     ///         (zero for native) goes to `recipient`, deposited for the user under `orderId` unless it is zero
     struct SweepWithMinimum {
@@ -88,6 +95,13 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
     /// @notice Emitted when the owner allows or removes a depository
     event DepositoryUpdated(address depository, bool allowed);
 
+    /// @notice The Permit2 contracts other than `PERMIT2` that a fill may name. Set by the owner on each chain,
+    ///         in storage, so that the proxy's code and CREATE2 address stay the same on every chain
+    mapping(address => bool) public isPermit2;
+
+    /// @notice Emitted when the owner allows or removes a Permit2
+    event Permit2Updated(address permit2, bool allowed);
+
     bytes32 public constant _CALL3VALUE_TYPEHASH =
         keccak256(
             "Call3Value(address target,bool allowFailure,uint256 value,bytes callData)"
@@ -117,6 +131,13 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
         );
     string public constant _TAIL_WITNESS_TYPE_STRING =
         "TailWitness witness)SweepWithMinimum(address token,uint256 minAmount,address recipient,bytes32 orderId)TailWitness(address relayer,address refundTo,SweepWithMinimum tail)TokenPermissions(address token,uint256 amount)";
+
+    /// @notice The type hash and the name hash of the EIP-712 domain of Permit2
+    bytes32 private constant _PERMIT2_DOMAIN_TYPEHASH =
+        keccak256(
+            "EIP712Domain(string name,uint256 chainId,address verifyingContract)"
+        );
+    bytes32 private constant _PERMIT2_NAME_HASH = keccak256("Permit2");
 
     /// @notice Holds `_ENTERED` while a guarded function runs. The storage version starts at `_NOT_ENTERED`,
     ///         so that a call changes the slot between two non-zero values.
@@ -180,6 +201,39 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
     ) external onlyOwner nonReentrant {
         isDepository[depository] = allowed;
         emit DepositoryUpdated(depository, allowed);
+    }
+
+    /// @notice Allow or remove a Permit2 that `allowedPermit2TransferAndMulticall` and
+    ///         `allowedPermit2TransferAndMulticallWithTail` may call
+    /// @dev    An allowed Permit2 checks the user's signature and moves the tokens, and this contract checks only
+    ///         that the router received them. An allowed contract cannot move the tokens of a user who did not
+    ///         approve that contract. To be allowed, a contract must answer with the EIP-712 domain of Permit2
+    ///         for its own address and this chain, so that a signature for one Permit2 is not valid for another
+    ///         one. The check runs only here, so allow only a contract that keeps that domain. Removing an
+    ///         address stops the fills of the orders signed for it
+    /// @param permit2 The Permit2 contract
+    /// @param allowed Whether a fill may name it
+    function setPermit2(
+        address permit2,
+        bool allowed
+    ) external onlyOwner nonReentrant {
+        if (
+            allowed &&
+            IPermit2(permit2).DOMAIN_SEPARATOR() !=
+            keccak256(
+                abi.encode(
+                    _PERMIT2_DOMAIN_TYPEHASH,
+                    _PERMIT2_NAME_HASH,
+                    block.chainid,
+                    permit2
+                )
+            )
+        ) {
+            revert InvalidPermit2();
+        }
+
+        isPermit2[permit2] = allowed;
+        emit Permit2Updated(permit2, allowed);
     }
 
     /// @notice Withdraw function in case funds get stuck in contract
@@ -385,6 +439,7 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
         address[] memory tokens;
         if (permitSignature.length != 0) {
             tokens = _handleBatchPermit(
+                PERMIT2,
                 user,
                 metadata,
                 permit,
@@ -437,49 +492,107 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
         bytes calldata metadata,
         bytes memory permitSignature
     ) external nonReentrant returns (Result[] memory returnData) {
-        if (
-            permit.permitted.length != 1 ||
-            refundTo == address(0) ||
-            refundTo == ROUTER ||
-            refundTo == address(this) ||
-            tail.minAmount == 0 ||
-            tail.recipient == address(0) ||
-            tail.recipient == address(this) ||
-            tail.recipient == ROUTER ||
-            (tail.orderId != bytes32(0) && !isDepository[tail.recipient])
-        ) {
-            revert InvalidTail();
+        returnData = _fillWithTail(
+            false,
+            address(PERMIT2),
+            user,
+            permit,
+            solverCalls,
+            tail,
+            refundTo,
+            metadata,
+            permitSignature
+        );
+    }
+
+    /// @notice Use a Permit2 that the owner allowed to transfer tokens to RelayRouter and perform an arbitrary
+    ///         multicall. The same as `permit2TransferAndMulticall` with a signature, with two differences:
+    ///         `permit2` checks the signature and moves the tokens, and the call reverts if the router receives
+    ///         less of a token than the permit names.
+    /// @dev    The user signs for `permit2`, with this contract as the spender.
+    /// @param permit2 The allowed Permit2 that the user signed for
+    /// @param user The address of the user
+    /// @param permit The permit details
+    /// @param calls The calls to perform
+    /// @param refundTo The address to refund any leftover permitted tokens and native value to
+    /// @param nftRecipient The address to set as recipient of ERC721/ERC1155 mints
+    /// @param metadata Additional data to associate the call to
+    /// @param permitSignature The signature for the permit
+    /// @return returnData The return data from the multicall
+    function allowedPermit2TransferAndMulticall(
+        address permit2,
+        address user,
+        ISignatureTransfer.PermitBatchTransferFrom memory permit,
+        Call3Value[] calldata calls,
+        address refundTo,
+        address nftRecipient,
+        bytes calldata metadata,
+        bytes memory permitSignature
+    ) external payable nonReentrant returns (Result[] memory returnData) {
+        // Revert if refundTo is zero address
+        if (refundTo == address(0)) {
+            revert RefundToCannotBeZeroAddress();
         }
 
-        address[] memory tokens = _handleBatchPermit(
+        address[] memory tokens = _handleAllowedBatchPermit(
+            permit2,
             user,
             metadata,
             permit,
-            _getTailWitnessHash(refundTo, tail),
-            _TAIL_WITNESS_TYPE_STRING,
+            _getRelayerWitnessHash(refundTo, nftRecipient, metadata, calls),
+            _RELAYER_WITNESS_TYPE_STRING,
             permitSignature
         );
 
-        Call3Value[] memory calls = new Call3Value[](solverCalls.length + 1);
-        for (uint256 i = 0; i < solverCalls.length; i++) {
-            calls[i] = solverCalls[i];
-        }
-        calls[solverCalls.length] = Call3Value({
-            target: ROUTER,
-            allowFailure: false,
-            value: 0,
-            callData: _getTailCallData(user, tail)
-        });
-
-        returnData = IRelayRouter(ROUTER).multicall(
+        // Call multicall on the router
+        returnData = IRelayRouter(ROUTER).multicall{value: msg.value}(
             calls,
             refundTo,
-            address(0),
+            nftRecipient,
             metadata
         );
 
         _cleanupErc20s(tokens, refundTo, metadata);
         IRelayRouter(ROUTER).cleanupNative(0, refundTo, metadata);
+    }
+
+    /// @notice Use a Permit2 that the owner allowed to transfer tokens to RelayRouter, run the relayer's calls,
+    ///         and then run the tail that the user signed as the last call. The same as
+    ///         `permit2TransferAndMulticallWithTail`, with two differences: `permit2` checks the signature and
+    ///         moves the tokens, and the call reverts if the router receives less of the token than the permit
+    ///         names.
+    /// @dev    The user signs for `permit2`, with this contract as the spender. When the owner removes `permit2`
+    ///         with `setPermit2`, the fills of the orders signed for it stop.
+    /// @param permit2 The allowed Permit2 that the user signed for
+    /// @param user The address of the user
+    /// @param permit The permit details
+    /// @param solverCalls The calls to perform before the tail
+    /// @param tail The last call, as the user signed it
+    /// @param refundTo The address to refund any leftover permitted tokens and native value to
+    /// @param metadata Additional data to associate the call to
+    /// @param permitSignature The signature for the permit
+    /// @return returnData The return data from the multicall, with the tail last
+    function allowedPermit2TransferAndMulticallWithTail(
+        address permit2,
+        address user,
+        ISignatureTransfer.PermitBatchTransferFrom memory permit,
+        Call3Value[] calldata solverCalls,
+        SweepWithMinimum calldata tail,
+        address refundTo,
+        bytes calldata metadata,
+        bytes memory permitSignature
+    ) external nonReentrant returns (Result[] memory returnData) {
+        returnData = _fillWithTail(
+            true,
+            permit2,
+            user,
+            permit,
+            solverCalls,
+            tail,
+            refundTo,
+            metadata,
+            permitSignature
+        );
     }
 
     /// @notice Use ERC3009 authorizations to transfer tokens to RelayRouter and execute a signed multicall
@@ -800,7 +913,87 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
             );
     }
 
+    /// @notice Internal function for a tail fill, through `PERMIT2` or through a Permit2 that the owner allowed
+    /// @param checkPermit2 Whether `permit2` must be in `isPermit2` and its transfer is checked. False for `PERMIT2`
+    /// @param permit2 The Permit2 that the user signed for
+    /// @param user The address of the user
+    /// @param permit The permit details
+    /// @param solverCalls The calls to perform before the tail
+    /// @param tail The last call, as the user signed it
+    /// @param refundTo The address to refund any leftover permitted tokens and native value to
+    /// @param metadata Additional data to associate the call to
+    /// @param permitSignature The signature for the permit
+    /// @return returnData The return data from the multicall, with the tail last
+    function _fillWithTail(
+        bool checkPermit2,
+        address permit2,
+        address user,
+        ISignatureTransfer.PermitBatchTransferFrom memory permit,
+        Call3Value[] calldata solverCalls,
+        SweepWithMinimum calldata tail,
+        address refundTo,
+        bytes calldata metadata,
+        bytes memory permitSignature
+    ) internal returns (Result[] memory returnData) {
+        if (
+            permit.permitted.length != 1 ||
+            refundTo == address(0) ||
+            refundTo == ROUTER ||
+            refundTo == address(this) ||
+            tail.minAmount == 0 ||
+            tail.recipient == address(0) ||
+            tail.recipient == address(this) ||
+            tail.recipient == ROUTER ||
+            (tail.orderId != bytes32(0) && !isDepository[tail.recipient])
+        ) {
+            revert InvalidTail();
+        }
+
+        bytes32 witness = _getTailWitnessHash(refundTo, tail);
+        address[] memory tokens = checkPermit2
+            ? _handleAllowedBatchPermit(
+                permit2,
+                user,
+                metadata,
+                permit,
+                witness,
+                _TAIL_WITNESS_TYPE_STRING,
+                permitSignature
+            )
+            : _handleBatchPermit(
+                IPermit2(permit2),
+                user,
+                metadata,
+                permit,
+                witness,
+                _TAIL_WITNESS_TYPE_STRING,
+                permitSignature
+            );
+
+        Call3Value[] memory calls = new Call3Value[](solverCalls.length + 1);
+        for (uint256 i = 0; i < solverCalls.length; i++) {
+            calls[i] = solverCalls[i];
+        }
+        calls[solverCalls.length] = Call3Value({
+            target: ROUTER,
+            allowFailure: false,
+            value: 0,
+            callData: _getTailCallData(user, tail)
+        });
+
+        returnData = IRelayRouter(ROUTER).multicall(
+            calls,
+            refundTo,
+            address(0),
+            metadata
+        );
+
+        _cleanupErc20s(tokens, refundTo, metadata);
+        IRelayRouter(ROUTER).cleanupNative(0, refundTo, metadata);
+    }
+
     /// @notice Internal function to handle a permit batch transfer
+    /// @param permit2 The Permit2 that checks the signature and moves the tokens
     /// @param user The address of the user
     /// @param metadata Additional data to associate the call to
     /// @param permit The permit details
@@ -808,6 +1001,7 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
     /// @param witnessTypeString The Permit2 witness type string of `witness`
     /// @param permitSignature The signature for the permit
     function _handleBatchPermit(
+        IPermit2 permit2,
         address user,
         bytes calldata metadata,
         ISignatureTransfer.PermitBatchTransferFrom memory permit,
@@ -843,7 +1037,7 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
         }
 
         // Use the SignatureTransferDetails and permit signature to transfer tokens to the router
-        PERMIT2.permitWitnessTransferFrom(
+        permit2.permitWitnessTransferFrom(
             permit,
             signatureTransferDetails,
             // When using a permit signature, cannot deposit on behalf of someone else other than `user`
@@ -852,6 +1046,64 @@ abstract contract RelayApprovalProxyBase is Ownable, EIP712 {
             witnessTypeString,
             permitSignature
         );
+    }
+
+    /// @notice Internal function to handle a permit batch transfer through a Permit2 that the owner allowed
+    /// @dev    An allowed Permit2 is not trusted to move the tokens: the router's balance of each permitted token
+    ///         must grow by the total that the permit names for that token, or the call reverts. A token whose
+    ///         transfer delivers less than its amount reverts here: a fee-on-transfer token, or a token that
+    ///         rounds a transfer down
+    /// @param permit2 The allowed Permit2 that the user signed for
+    /// @param user The address of the user
+    /// @param metadata Additional data to associate the call to
+    /// @param permit The permit details
+    /// @param witness The hash of the witness the user signed
+    /// @param witnessTypeString The Permit2 witness type string of `witness`
+    /// @param permitSignature The signature for the permit
+    function _handleAllowedBatchPermit(
+        address permit2,
+        address user,
+        bytes calldata metadata,
+        ISignatureTransfer.PermitBatchTransferFrom memory permit,
+        bytes32 witness,
+        string memory witnessTypeString,
+        bytes memory permitSignature
+    ) internal returns (address[] memory tokens) {
+        if (!isPermit2[permit2]) {
+            revert InvalidPermit2();
+        }
+
+        uint256 length = permit.permitted.length;
+        uint256[] memory balances = new uint256[](length);
+        for (uint256 i = 0; i < length; i++) {
+            balances[i] = IERC20(permit.permitted[i].token).balanceOf(ROUTER);
+        }
+
+        tokens = _handleBatchPermit(
+            IPermit2(permit2),
+            user,
+            metadata,
+            permit,
+            witness,
+            witnessTypeString,
+            permitSignature
+        );
+
+        for (uint256 i = 0; i < length; i++) {
+            address token = tokens[i];
+
+            // A permit can name the same token more than once, so the balance must grow by the total for the token
+            uint256 required = balances[i];
+            for (uint256 j = 0; j < length; j++) {
+                if (tokens[j] == token) {
+                    required += permit.permitted[j].amount;
+                }
+            }
+
+            if (IERC20(token).balanceOf(ROUTER) < required) {
+                revert InsufficientTransfer(token);
+            }
+        }
     }
 
     function _cleanupErc20s(

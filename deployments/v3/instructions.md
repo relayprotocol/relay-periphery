@@ -30,9 +30,9 @@ What has to hold before any 4.0 router takes fills:
 
 `RelayApprovalProxy` is redeployed at a new address, because the router address is one of its
 constructor arguments and part of its CREATE2 input. Its code is new as well: this is the
-first deployment of the residue sweep of DEC-2400, of `permit2TransferAndMulticallWithTail` and of
-the reentrancy guard on every entry point. Its version is 4.0, which is also the EIP-712 domain
-version that multicall authorizations are signed against.
+first deployment of the residue sweep of DEC-2400, of `permit2TransferAndMulticallWithTail`, of the
+entry points with an allowed Permit2 and of the reentrancy guard on every entry point. Its version
+is 4.0, which is also the EIP-712 domain version that multicall authorizations are signed against.
 
 A limit-order tail with an order id deposits only into a depository that the proxy owner allowed.
 The proxy allows none at deploy, so its address stays the same on every chain. On each chain,
@@ -41,6 +41,35 @@ orders run there: `0x4cD00E387622C35bDDB9b4c962C136462338BC31` on most chains,
 `0x59916DA825D2D2eC1BF878D71c88826F6633ecca` on cronos, metis, mantle and linea, and
 `0x5Feab8dB4534F9F7E2669Bb260c57a01aD1c12e3` on testnets. Until then, every tail fill with an
 order id on that chain reverts with `InvalidTail`.
+
+The proxy can also fill through a Permit2 other than `PERMIT2`, with
+`allowedPermit2TransferAndMulticall` and `allowedPermit2TransferAndMulticallWithTail`. It allows
+none at deploy, so its address stays the same on every chain. On a chain where users approved
+another Permit2, the owner calls `setPermit2(<permit2>, true)`. Until then, every fill that names
+that contract reverts with `InvalidPermit2`. The call `setPermit2(<permit2>, true)` succeeds only
+if the contract answers `DOMAIN_SEPARATOR()` with the EIP-712 domain of Permit2 for its own address
+and the chain id. For a different answer, the call reverts with `InvalidPermit2`. For an address
+that has no code or no such function, the call reverts without data. A contract that answers with
+the domain of a different Permit2 takes the signatures that users made for that one. To do the
+same check before the call, make sure that these two commands print the same value:
+
+```
+cast call <permit2> "DOMAIN_SEPARATOR()(bytes32)" --rpc-url <rpc url>
+cast keccak $(cast abi-encode "f(bytes32,bytes32,uint256,address)" \
+    $(cast keccak "EIP712Domain(string name,uint256 chainId,address verifyingContract)") \
+    $(cast keccak "Permit2") <chain id> <permit2>)
+```
+
+After the call, `cast call <proxy> "isPermit2(address)(bool)" <permit2> --rpc-url <rpc url>` prints
+`true`.
+
+The proxy does this check only in `setPermit2`. If the code of the contract can change, do the
+check again after each change, and call `setPermit2(<permit2>, false)` if the two values are
+different. The proxy checks only that the router received the permitted amounts: the allowed
+contract checks the signature, the nonce and the deadline. A token whose transfer delivers less
+than its amount does not fill through an allowed Permit2: a fee-on-transfer token, or a token that
+rounds a transfer down, such as stETH. If the contract keeps a list of spenders, its owner must
+also add the proxy to that list.
 
 4.0 is the first version compiled with a Yul optimizer step sequence of its own, next to the
 `optimizer_runs = 1_000_000` it shares with 3.2 (see `foundry.toml`). Compiler settings are
