@@ -72,6 +72,9 @@ contract BaseTest is Test {
     function makeAccountAndDeal(string memory name, uint256 amount) internal returns (Account memory) {
         (address addr, uint256 pk) = makeAddrAndKey(name);
 
+        // The key of a named account is public, so on a forked chain the address can have code
+        // (an EIP-7702 delegation). The tests use these accounts as plain EOAs.
+        vm.etch(addr, "");
         vm.deal(addr, amount);
 
         return Account({addr: addr, key: pk});

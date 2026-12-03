@@ -85,9 +85,16 @@ contract RelayRouterUsdtCleanupTest is Test {
     ///         behaviour the fix removes from the router.
     function test_rootCause_typedApproveOnUsdtReverts() public {
         // The typed IERC20 interface expects a bool return; USDT returns none,
-        // so the call reverts without data.
+        // so the caller reverts without data while it decodes the result. The
+        // call to USDT itself succeeds, so the typed approve runs in a call of
+        // its own for `expectRevert` to see the revert.
         vm.expectRevert();
-        IERC20(USDT).approve(address(0xBEEF), 1e6);
+        this.typedApproveOnUsdt(address(0xBEEF), 1e6);
+    }
+
+    /// @dev The typed approve of `test_rootCause_typedApproveOnUsdtReverts`.
+    function typedApproveOnUsdt(address spender, uint256 amount) external {
+        IERC20(USDT).approve(spender, amount);
     }
 
     /// @notice The fix: cleanupErc20sViaCall approves and consumes real USDT
