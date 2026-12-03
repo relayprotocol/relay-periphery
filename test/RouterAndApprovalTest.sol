@@ -209,16 +209,13 @@ contract RouterAndApprovalTest is BaseTest, EIP712 {
 
         // Generate a permit from alice
 
-        bytes32 witness = keccak256(
-            abi.encode(
-                _RELAYER_WITNESS_TYPEHASH,
-                bob.addr,
-                0,
-                alice.addr,
-                alice.addr,
-                bytes(""),
-                _getCallsHash(calls)
-            )
+        bytes32 witness = _getRelayerWitnessHash(
+            bob.addr,
+            0,
+            alice.addr,
+            alice.addr,
+            bytes(""),
+            calls
         );
         bytes memory permitSignature = getPermit2BatchWitnessSignature(
             permit,
@@ -885,16 +882,13 @@ contract RouterAndApprovalTest is BaseTest, EIP712 {
 
         // Get permit signature
 
-        bytes32 witness = keccak256(
-            abi.encode(
-                _RELAYER_WITNESS_TYPEHASH,
-                bob.addr,
-                0,
-                alice.addr,
-                alice.addr,
-                bytes(""),
-                _getCallsHash(calls)
-            )
+        bytes32 witness = _getRelayerWitnessHash(
+            bob.addr,
+            0,
+            alice.addr,
+            alice.addr,
+            bytes(""),
+            calls
         );
         bytes memory permitSignature = getPermit2BatchWitnessSignature(
             permit,
