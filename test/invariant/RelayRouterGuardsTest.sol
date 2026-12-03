@@ -789,7 +789,7 @@ contract GuardsHandler is Test {
             (ok, ret) = address(proxy)
                 .call(
                     abi.encodeCall(
-                        RelayApprovalProxy.transferAndMulticall,
+                        proxy.transferAndMulticall,
                         (new address[](0), new uint256[](0), cmds, REFUND, nftRecipient, META)
                     )
                 );

@@ -445,9 +445,7 @@ contract ParityHandler is Test {
                 if (n > 0) (tokens[0], amounts[0]) = (_token(wi, p.token0), p.amount0);
                 if (n > 1) tokens[1] = _token(wi, p.token1);
                 if (amounts.length > 1) amounts[1] = p.amount1;
-                data = abi.encodeCall(
-                    RelayApprovalProxy.transferAndMulticall, (tokens, amounts, calls, refundTo, nftTo, META)
-                );
+                data = abi.encodeCall(x.proxy.transferAndMulticall, (tokens, amounts, calls, refundTo, nftTo, META));
             }
         } else if (kind == CLEANUP_ERC20S || kind == CLEANUP_ERC20S_VIA_CALL) {
             uint256 n = p.shape % 2 + 1;
